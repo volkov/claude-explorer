@@ -171,6 +171,7 @@ a:hover { text-decoration: underline; }
 .project-card:hover { border-color: var(--accent); }
 .project-card h3 { font-size: 15px; font-weight: 600; margin-bottom: 4px; word-break: break-all; }
 .project-card .meta { font-size: 12px; color: var(--text-dim); display: flex; gap: 12px; }
+.project-card .project-tag { margin-left: auto; color: var(--text-dimmer); font-family: 'SF Mono', 'Fira Code', monospace; }
 
 /* Session table */
 .session-list { display: flex; flex-direction: column; gap: 4px; }
@@ -190,6 +191,7 @@ a:hover { text-decoration: underline; }
 .session-row:hover { border-color: var(--accent); }
 .session-row .slug { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .session-row .session-id { color: var(--text-dimmer); font-weight: 400; font-size: 12px; margin-left: 6px; }
+.session-row .session-path { display: block; color: var(--text-dimmer); font-weight: 400; font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
 .session-row .date { color: var(--text-dim); font-size: 12px; }
 .session-row .size { color: var(--text-dimmer); font-size: 12px; text-align: right; }
 .session-row .badge {
@@ -1068,6 +1070,10 @@ function route() {
     renderSubagent(parts[1], parts[2], parts[3]);
   } else if (parts[0] === 'codex' && parts[1]) {
     renderCodexTranscript(parts[1]);
+  } else if (parts[0] === 'antigravity' && parts[1]) {
+    renderAntigravityTranscript(parts[1]);
+  } else if (parts[0] === 'antigravity') {
+    renderAntigravityList();
   } else {
     renderProjectList();
   }
@@ -1086,24 +1092,38 @@ async function renderProjectList() {
   breadcrumb.innerHTML = '';
   app.innerHTML = '<div class="loading"><div class="spinner"></div></div>';
 
-  let projects;
+  let projects, antigravity;
   try {
-    projects = await api('/api/projects');
+    // Antigravity is optional: without its sessions the Claude projects still show.
+    [projects, antigravity] = await Promise.all([
+      api('/api/projects'),
+      api('/api/antigravity/sessions').catch(() => []),
+    ]);
   } catch (e) {
     app.innerHTML = `<div class="loading">Error loading projects: ${esc(e.message)}</div>`;
     return;
   }
   for (const p of projects) _projectNames[p.dir] = p.name;
+  const cards = projects.map(p => ({
+    href: `#/project/${encodeURIComponent(p.dir)}`, name: p.name, sessionCount: p.sessionCount, lastModified: p.lastModified,
+  }));
+  // All Antigravity conversations share one card, placed by its latest activity.
+  if (Array.isArray(antigravity) && antigravity.length) {
+    const lastModified = antigravity.map(s => s.lastModified).sort().pop();
+    cards.push({ href: '#/antigravity', name: 'Antigravity', sessionCount: antigravity.length, lastModified, tag: 'agy' });
+    cards.sort((a, b) => b.lastModified.localeCompare(a.lastModified));
+  }
   let html = '<input class="search-bar" placeholder="Search projects..." id="projectSearch">';
   html += '<div class="project-grid" id="projectGrid">';
-  for (const p of projects) {
+  for (const p of cards) {
     const date = new Date(p.lastModified).toLocaleDateString('ru-RU', { day: 'numeric', month: 'short', year: 'numeric' });
     html += `
-      <div class="project-card" onclick="location.hash='#/project/${encodeURIComponent(p.dir)}'">
+      <div class="project-card" onclick="location.hash='${p.href}'">
         <h3>${esc(p.name)}</h3>
         <div class="meta">
           <span>${p.sessionCount} sessions</span>
           <span>${date}</span>
+          ${p.tag ? `<span class="project-tag">${esc(p.tag)}</span>` : ''}
         </div>
       </div>`;
   }
@@ -1294,6 +1314,96 @@ async function renderCodexTranscript(sessionId) {
   }
 }
 
+// All Antigravity conversations, newest first: #/antigravity. Each row shows
+// the conversation's title (or its prompt) and the folder it ran in.
+async function renderAntigravityList() {
+  stopActivePolling();
+  breadcrumb.innerHTML = `<a href="#/">Projects</a><span>/</span>Antigravity`;
+  app.innerHTML = '<div class="loading"><div class="spinner"></div></div>';
+
+  let sessions;
+  try {
+    sessions = await api('/api/antigravity/sessions');
+  } catch (e) {
+    app.innerHTML = `<div class="loading">Error loading Antigravity sessions: ${esc(e.message)}</div>`;
+    return;
+  }
+  let html = '<input class="search-bar" placeholder="Search sessions..." id="sessionSearch">';
+  html += '<div class="session-list" id="sessionGrid">';
+  for (const s of sessions) {
+    const date = new Date(s.timestamp).toLocaleString('ru-RU', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+    const size = (s.fileSize / 1024).toFixed(0) + ' KB';
+    const activeBadge = s.isActive ? '<span class="badge active">● Active</span>' : '';
+    html += `
+      <div class="session-row" onclick="location.hash='#/antigravity/${encodeURIComponent(s.sessionId)}'">
+        <span class="slug">${antigravityLabelHtml(s, activeBadge)}</span>
+        <span class="date">${date}</span>
+        <span class="size">${size}</span>
+        <span class="badge empty"></span>
+      </div>`;
+  }
+  html += '</div>';
+  if (!sessions.length) html = '<div class="loading">No Antigravity conversations found</div>';
+  app.innerHTML = html;
+
+  const search = $('sessionSearch');
+  if (search) search.addEventListener('input', (e) => {
+    const q = e.target.value.toLowerCase();
+    document.querySelectorAll('.session-row').forEach(row => {
+      row.style.display = row.querySelector('.slug').textContent.toLowerCase().includes(q) ? '' : 'none';
+    });
+  });
+}
+
+// Title (or the prompt's first words) with the short id dimmed beside it, and
+// the folder the conversation ran in on a second, dimmer line.
+function antigravityLabelHtml(s, badgeHtml = '') {
+  const id = esc(s.sessionId.slice(0, 8));
+  const name = s.title || s.preview;
+  const label = name ? `<span class="session-name">${esc(name)}</span><span class="session-id">${id}</span>` : id;
+  const folder = s.cwd || (s.workspaces || []).join(', ');
+  return `${label} ${badgeHtml}${folder ? `<span class="session-path">${esc(folder)}</span>` : ''}`;
+}
+
+function antigravityCrumbHtml(sessionId, data) {
+  const shortId = esc(sessionId.slice(0, 8));
+  const crumb = data && data.title
+    ? `<span class="crumb-session" title="${esc(data.title)} · ${esc(sessionId)}">${esc(data.title)}</span>`
+    : `<span class="crumb-session crumb-id" title="${esc(sessionId)}">${shortId}</span>`;
+  return `<a href="#/">Projects</a><span>/</span><a href="#/antigravity">Antigravity</a><span>/</span>${crumb}`;
+}
+
+function renderAntigravityData(data, sessionId) {
+  breadcrumb.innerHTML = antigravityCrumbHtml(sessionId, data);
+  const banner = `<div class="subagent-banner">
+    <span>Antigravity transcript <strong>${esc(sessionId.slice(0, 8))}</strong></span>
+    <span style="opacity:0.7">agy --conversation=${esc(sessionId)}</span>
+  </div>`;
+  renderTranscriptData(data, null, sessionId, banner);
+}
+
+async function renderAntigravityTranscript(sessionId) {
+  stopActivePolling();
+  cleanupScrollTracking();
+  breadcrumb.innerHTML = antigravityCrumbHtml(sessionId, null);
+  app.innerHTML = '<div class="loading"><div class="spinner"></div></div>';
+
+  try {
+    const data = await api(`/api/antigravity/transcript/${encodeURIComponent(sessionId)}`);
+    renderAntigravityData(data, sessionId);
+
+    // If actively running, jump to the latest output immediately.
+    try {
+      const { isActive } = await api(`/api/antigravity/status/${encodeURIComponent(sessionId)}`);
+      if (isActive) scrollToBottom();
+    } catch {}
+
+    startAntigravityPolling(sessionId);
+  } catch (e) {
+    app.innerHTML = `<div class="loading">Error loading Antigravity transcript: ${esc(e.message)}</div>`;
+  }
+}
+
 // Ignore invisible messages before grouping so tool results and sidechains do
 // not split a run. Keep source positions as stable IDs while live data grows.
 function groupTranscriptEntries(data) {
@@ -1415,7 +1525,7 @@ function renderTranscriptData(data, projectDir, sessionId, bannerHtml) {
     }
   }
 
-  const transcriptKey = JSON.stringify([!!data.isCodex, projectDir, sessionId, data.agentId || null]);
+  const transcriptKey = JSON.stringify([!!data.isCodex, !!data.isAntigravity, projectDir, sessionId, data.agentId || null]);
   const disclosureState = captureTranscriptDisclosures(transcriptKey);
   let html = '';
   // NOTE: the "Working" activity pill is a persistent node in the header, OUTSIDE
@@ -1428,6 +1538,7 @@ function renderTranscriptData(data, projectDir, sessionId, bannerHtml) {
   const meta = [];
   if (data.slug) meta.push(`<span><strong>Session:</strong> ${esc(data.slug)}</span>`);
   if (data.cwd) meta.push(`<span><strong>CWD:</strong> ${esc(data.cwd)}</span>`);
+  else if (data.workspaces && data.workspaces.length) meta.push(`<span><strong>Workspaces:</strong> ${esc(data.workspaces.join(', '))}</span>`);
   if (data.version) meta.push(`<span><strong>Version:</strong> ${esc(data.version)}</span>`);
   if (data.gitBranch) meta.push(`<span><strong>Branch:</strong> ${esc(data.gitBranch)}</span>`);
   // Model + current context usage, kept together and understated.
@@ -1715,13 +1826,24 @@ function renderTodoWrite(block, toolResultMap, key) {
   return html;
 }
 
-// Codex shell tools (function `exec_command` / freeform `exec` / `shell`) map to
-// the Bash view; `apply_patch` maps to the Edit view.
-const CODEX_SHELL_TOOLS = new Set(['exec_command', 'exec', 'shell', 'container.exec', 'local_shell']);
+// Other agents' tools that render like a Claude Code one (the parser maps
+// their inputs onto the Claude keys: command, file_path, content, ...).
+// Codex: shell tools (function `exec_command` / freeform `exec` / `shell`)
+// map to the Bash view; `apply_patch` keeps its own patch view.
+// Antigravity: run_command / read_file / write_file / edit_file.
+const TOOL_KINDS = {
+  exec_command: 'bash', exec: 'bash', shell: 'bash', 'container.exec': 'bash', local_shell: 'bash',
+  run_command: 'bash', read_file: 'read', write_file: 'write', edit_file: 'edit',
+};
+
+function toolKind(name) {
+  const n = (name || '').toLowerCase();
+  return TOOL_KINDS[n] || n;
+}
 
 function getToolClass(name) {
-  const n = (name || '').toLowerCase();
-  if (n === 'bash' || CODEX_SHELL_TOOLS.has(n)) return 'bash';
+  const n = toolKind(name);
+  if (n === 'bash') return 'bash';
   if (n === 'read') return 'read';
   if (n === 'write') return 'write';
   if (n === 'edit' || n === 'apply_patch') return 'edit';
@@ -1733,8 +1855,7 @@ function getToolClass(name) {
 }
 
 function getToolIcon(name) {
-  const n = (name || '').toLowerCase();
-  if (CODEX_SHELL_TOOLS.has(n)) return '\u25b6';
+  const n = toolKind(name);
   if (n === 'apply_patch') return '\u270f\ufe0f';
   const icons = {
     bash: '\u25b6', read: '\ud83d\udcc4', write: '\u270f\ufe0f', edit: '\u270f\ufe0f',
@@ -1747,8 +1868,8 @@ function getToolIcon(name) {
 
 function getToolDesc(block) {
   const input = block.input || {};
-  const n = (block.name || '').toLowerCase();
-  if (n === 'bash' || CODEX_SHELL_TOOLS.has(n)) return input.command || input.description || '';
+  const n = toolKind(block.name);
+  if (n === 'bash') return input.command || input.description || '';
   if (n === 'apply_patch') return codexPatchDesc(input.patch);
   if (n === 'read') return input.file_path || '';
   if (n === 'write') return input.file_path || '';
@@ -1773,12 +1894,16 @@ function codexPatchDesc(patch) {
 
 function formatToolInput(block) {
   const input = block.input || {};
-  const n = (block.name || '').toLowerCase();
-  if (n === 'bash' || CODEX_SHELL_TOOLS.has(n)) return input.command || JSON.stringify(input, null, 2);
+  const n = toolKind(block.name);
+  if (n === 'bash') return input.command || JSON.stringify(input, null, 2);
   if (n === 'apply_patch') return input.patch || '';
   if (n === 'read') return input.file_path || '';
   if (n === 'write') return `File: ${input.file_path || ''}\n---\n${(input.content || '').slice(0, 2000)}`;
-  if (n === 'edit') return `File: ${input.file_path || ''}\n\n--- old ---\n${input.old_string || ''}\n\n--- new ---\n${input.new_string || ''}`;
+  if (n === 'edit') {
+    // One replacement, or several (Antigravity edit_file with Edits).
+    const hunks = Array.isArray(input.edits) && input.edits.length ? input.edits : [input];
+    return `File: ${input.file_path || ''}` + hunks.map(h => `\n\n--- old ---\n${(h && h.old_string) || ''}\n\n--- new ---\n${(h && h.new_string) || ''}`).join('');
+  }
   if (n === 'task' || n === 'agent') return input.prompt || '';
   if (n === 'grep') return JSON.stringify(input, null, 2);
   return JSON.stringify(input, null, 2);
@@ -2118,6 +2243,19 @@ function startCodexPolling(sessionId) {
       return parts[0] === 'codex' && parts[1] === encodeURIComponent(sessionId);
     },
     render: (data) => renderTranscriptData(data, null, sessionId),
+  });
+}
+
+// Antigravity conversations: #/antigravity/<conversationId>
+function startAntigravityPolling(sessionId) {
+  _startPolling({
+    statusUrl: `/api/antigravity/status/${encodeURIComponent(sessionId)}`,
+    transcriptUrl: `/api/antigravity/transcript/${encodeURIComponent(sessionId)}`,
+    routeMatches: () => {
+      const parts = (location.hash.slice(1) || '/').split('/').filter(Boolean);
+      return parts[0] === 'antigravity' && parts[1] === encodeURIComponent(sessionId);
+    },
+    render: (data) => renderAntigravityData(data, sessionId),
   });
 }
 

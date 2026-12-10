@@ -1,6 +1,7 @@
 # Claude Transcript Viewer
 
-Local web viewer for Claude Code transcripts from `~/.claude/projects/`.
+Local web viewer for Claude Code transcripts from `~/.claude/projects/`, plus
+Codex rollouts and Antigravity CLI conversations.
 
 ## Features
 
@@ -30,6 +31,16 @@ Local web viewer for Claude Code transcripts from `~/.claude/projects/`.
   Code — labels the session in the project list (short id dimmed beside it)
   and ends the breadcrumb of an open session, tagged `renamed` or `auto`.
 - Navigate from parent session into subagent transcripts (Task/Skill)
+- Antigravity CLI (`agy`) conversations: an **Antigravity** card on the home
+  page lists every conversation in `~/.gemini/antigravity-cli/brain/` (and the
+  desktop app's `~/.gemini/antigravity/brain/`), newest first, with the prompt
+  (or title) and the folder it ran in. A conversation opens at
+  `#/antigravity/<conversation_id>` and renders like a Claude session: prompt,
+  thinking, replies, tool calls (`run_command`, `read_file`, `write_file`,
+  `edit_file` use the Bash/Read/Write/Edit views) with their results, model and
+  context usage, live updates while it runs, and the `agy --conversation=<id>`
+  command to resume it. The context the CLI appends to the prompt (local time,
+  model change) is folded as System.
 - Sessions being written right now show a compact, pulsing "Working" pill in the
   header with the age of the latest message; it stays visible while scrolling.
 - Search/filter projects and sessions
