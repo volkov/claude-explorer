@@ -994,4 +994,327 @@ async function getCodexStatus(sessionId) {
   }
 }
 
-module.exports = { listProjects, listSessions, parseTranscript, isSessionActive, getSessionStatus, parseCodexRollout, getCodexStatus };
+// ── Antigravity support ────────────────────────────────────────────────
+//
+// The Antigravity CLI (`agy`) keeps every conversation in its "brain" folder,
+// addressed by the conversation id alone (like codex, no project dir):
+//   ~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl
+// Each line is one step {step_index, type, source, status, created_at, ...}:
+//   USER_INPUT        the prompt: <USER_REQUEST>…</USER_REQUEST> followed by
+//                     injected context (<ADDITIONAL_METADATA>, <USER_SETTINGS_CHANGE>)
+//   PLANNER_RESPONSE  a model turn: model, input/cache_read/output_tokens,
+//                     thinking, content (reply text), tool_calls [{name, args}]
+//   GENERIC           the outcome of one tool call (status DONE or ERROR)
+// Tool calls carry no ids — their GENERIC results follow in call order, so they
+// are paired positionally. transcript.jsonl beside it is a cut-down copy (long
+// fields truncated, args JSON-encoded) and only serves as a fallback.
+// The desktop app's ~/.gemini/antigravity has a brain folder too; search both.
+const ANTIGRAVITY_ROOTS = ['antigravity-cli', 'antigravity']
+  .map(name => path.join(require('os').homedir(), '.gemini', name));
+const ANTIGRAVITY_TRANSCRIPTS = [['transcript_full.jsonl', false], ['transcript.jsonl', true]];
+
+async function findAntigravityTranscriptIn(root, conversationId) {
+  const logs = path.join(root, 'brain', conversationId, '.system_generated', 'logs');
+  for (const [name, truncated] of ANTIGRAVITY_TRANSCRIPTS) {
+    const filePath = path.join(logs, name);
+    try {
+      const stat = await fs.promises.stat(filePath);
+      if (stat.isFile()) return { root, filePath, stat, truncated };
+    } catch {}
+  }
+  return null;
+}
+
+async function findAntigravityTranscript(conversationId) {
+  if (!conversationId || !UUID_RE.test(conversationId)) return null;
+  for (const root of ANTIGRAVITY_ROOTS) {
+    const found = await findAntigravityTranscriptIn(root, conversationId);
+    if (found) return found;
+  }
+  return null;
+}
+
+// The transcript does not say where the CLI ran or what the conversation is
+// called; the CLI's own caches do, partially: cache/conversation_metadata.json
+// (title, preview, workspace folders — conversations it loaded lately) and
+// cache/last_conversations.json (launch folder -> its latest conversation).
+const antigravityJsonCache = new Map(); // filePath -> { mtimeMs, value }
+
+async function readJsonCached(filePath) {
+  let stat;
+  try { stat = await fs.promises.stat(filePath); } catch { return null; }
+  const hit = antigravityJsonCache.get(filePath);
+  if (hit && hit.mtimeMs === stat.mtimeMs) return hit.value;
+  let value = null;
+  try { value = JSON.parse(await fs.promises.readFile(filePath, 'utf8')); } catch {}
+  antigravityJsonCache.set(filePath, { mtimeMs: stat.mtimeMs, value });
+  return value;
+}
+
+function fileUriToPath(uri) {
+  if (typeof uri !== 'string') return null;
+  if (!uri.startsWith('file://')) return uri || null;
+  try { return require('url').fileURLToPath(uri); } catch { return null; }
+}
+
+async function loadAntigravityIndex(root) {
+  const [meta, last] = await Promise.all([
+    readJsonCached(path.join(root, 'cache', 'conversation_metadata.json')),
+    readJsonCached(path.join(root, 'cache', 'last_conversations.json')),
+  ]);
+  const launchFolders = new Map();
+  if (last && typeof last === 'object') {
+    for (const [folder, id] of Object.entries(last)) {
+      if (typeof id === 'string') launchFolders.set(id.toLowerCase(), folder);
+    }
+  }
+  const conversations = (meta && meta.conversations && typeof meta.conversations === 'object') ? meta.conversations : {};
+  return {
+    info(conversationId) {
+      const entry = conversations[conversationId] || conversations[conversationId.toLowerCase()] || {};
+      const summary = (entry && entry.summary) || {};
+      const workspaces = (Array.isArray(summary.WorkspaceURIs) ? summary.WorkspaceURIs : [])
+        .map(fileUriToPath).filter(Boolean);
+      const str = v => (typeof v === 'string' && v.trim()) || null;
+      return {
+        title: str(summary.Title),
+        preview: str(summary.Preview),
+        cwd: launchFolders.get(conversationId.toLowerCase()) || (workspaces.length === 1 ? workspaces[0] : null),
+        workspaces,
+      };
+    },
+  };
+}
+
+// Split a USER_INPUT into the prompt itself and the context the CLI appended.
+const ANTIGRAVITY_REQUEST_RE = /<USER_REQUEST>\r?\n?([\s\S]*?)\r?\n?<\/USER_REQUEST>/;
+
+function splitAntigravityInput(content) {
+  const text = typeof content === 'string' ? content : '';
+  const m = text.match(ANTIGRAVITY_REQUEST_RE);
+  if (!m) return { request: text, context: '' };
+  return { request: m[1], context: (text.slice(0, m.index) + text.slice(m.index + m[0].length)).trim() };
+}
+
+// transcript.jsonl stores every arg JSON-encoded ('"/path"', '5000'); decode
+// what parses and keep the rest (truncated values no longer parse).
+function decodeAntigravityArgs(args) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return args;
+  const out = {};
+  for (const [k, v] of Object.entries(args)) {
+    if (typeof v !== 'string') { out[k] = v; continue; }
+    try { out[k] = JSON.parse(v); } catch { out[k] = v; }
+  }
+  return out;
+}
+
+// Antigravity args are PascalCase (Path, CommandLine, Content, ...). Add the
+// claude-like keys the shared renderer reads for the common tools, keeping the
+// original args alongside so nothing is lost in the input view.
+function antigravityToolInput(name, args) {
+  const a = (args && typeof args === 'object' && !Array.isArray(args)) ? args : { value: args };
+  switch (name) {
+    case 'run_command':
+      return { ...a, command: a.CommandLine, description: a.toolSummary };
+    case 'read_file':
+      return { ...a, file_path: a.Path };
+    case 'write_file':
+      return { ...a, file_path: a.Path, content: a.Content };
+    case 'edit_file': {
+      const input = { ...a, file_path: a.Path };
+      if (Array.isArray(a.Edits)) {
+        input.edits = a.Edits.map(e => ({ old_string: e && e.Target, new_string: e && e.Replacement }));
+      } else {
+        input.old_string = a.Target;
+        input.new_string = a.Replacement;
+      }
+      return input;
+    }
+    default:
+      return a;
+  }
+}
+
+// GENERIC step content opens with "Created At: …\nCompleted At: …" — noise next
+// to the tool call, so drop those two lines.
+function antigravityStepOutput(content) {
+  if (typeof content !== 'string') return content == null ? '' : JSON.stringify(content);
+  return content.replace(/^Created At: [^\n]*\n(?:Completed At: [^\n]*\n)?/, '');
+}
+
+async function parseAntigravityTranscript(conversationId) {
+  const found = await findAntigravityTranscript(conversationId);
+  if (!found) return null;
+  const { root, filePath, stat, truncated } = found;
+
+  const cacheKey = `antigravity/${conversationId}`;
+  if (cache.has(cacheKey) && cacheMtime.has(cacheKey) && cacheMtime.get(cacheKey) >= stat.mtimeMs) {
+    return cache.get(cacheKey);
+  }
+
+  const info = (await loadAntigravityIndex(root)).info(conversationId);
+  const messages = [];
+  let model = null;
+  let lastUsage = null;
+  let lastUsageModel = null;
+  let pendingCalls = []; // tool_use ids waiting for their GENERIC result, in call order
+
+  return new Promise((resolve) => {
+    const stream = fs.createReadStream(filePath, { encoding: 'utf8' });
+    const rl = readline.createInterface({ input: stream });
+
+    rl.on('line', (line) => {
+      let obj;
+      try { obj = JSON.parse(line); } catch { return; }
+      if (!obj || typeof obj !== 'object') return;
+      const ts = obj.created_at;
+      const step = Number.isInteger(obj.step_index) ? obj.step_index : messages.length;
+
+      if (obj.type === 'USER_INPUT') {
+        pendingCalls = [];
+        const { request, context } = splitAntigravityInput(obj.content);
+        if (request.trim()) messages.push({ type: 'user', role: 'user', timestamp: ts, text: request, toolResults: [], _raw: line });
+        if (context) messages.push({ type: 'system', role: 'system', timestamp: ts, text: context, toolResults: [], _raw: line });
+        return;
+      }
+
+      if (obj.type === 'PLANNER_RESPONSE') {
+        // A call left without a result (interrupted run) must not swallow the
+        // results of the calls made in this turn.
+        pendingCalls = [];
+        if (obj.model) model = obj.model;
+        const msg = { type: 'assistant', role: 'assistant', timestamp: ts, model: obj.model || model, blocks: [], _raw: line };
+        if (typeof obj.thinking === 'string' && obj.thinking.trim()) msg.blocks.push({ type: 'thinking', content: obj.thinking });
+        if (typeof obj.content === 'string' && obj.content.trim()) msg.blocks.push({ type: 'text', content: obj.content });
+        (Array.isArray(obj.tool_calls) ? obj.tool_calls : []).forEach((call, i) => {
+          const name = (call && call.name) || 'tool';
+          const args = truncated ? decodeAntigravityArgs(call && call.args) : (call && call.args);
+          const id = `antigravity-${step}-${i}`;
+          msg.blocks.push({ type: 'tool_use', id, name, input: antigravityToolInput(name, args) });
+          pendingCalls.push(id);
+        });
+        const usage = {
+          input_tokens: obj.input_tokens || 0,
+          cache_read_input_tokens: obj.cache_read_tokens || 0,
+          output_tokens: obj.output_tokens || 0,
+        };
+        if (usage.input_tokens + usage.cache_read_input_tokens > 0) {
+          msg.usage = usage;
+          lastUsage = usage;
+          lastUsageModel = msg.model;
+        }
+        messages.push(msg);
+        return;
+      }
+
+      if (obj.type === 'GENERIC' && pendingCalls.length) {
+        const isError = obj.status === 'ERROR' || !!obj.error;
+        let content = antigravityStepOutput(obj.content);
+        if (!content && isError) content = String(obj.error);
+        messages.push({
+          type: 'user', role: 'user', timestamp: ts, text: null,
+          toolResults: [{ toolUseId: pendingCalls.shift(), content, isError }],
+        });
+        return;
+      }
+
+      // Anything else with text (a GENERIC step no tool call asked for, step
+      // types this parser does not know yet) stays visible as folded context.
+      if (typeof obj.content === 'string' && obj.content.trim()) {
+        messages.push({ type: 'system', role: 'system', timestamp: ts, text: obj.content, toolResults: [], _raw: line });
+      }
+    });
+
+    rl.on('close', () => {
+      const context = lastUsage ? {
+        inputTokens: lastUsage.input_tokens,
+        cacheCreationTokens: 0,
+        cacheReadTokens: lastUsage.cache_read_input_tokens,
+        outputTokens: lastUsage.output_tokens,
+        total: lastUsage.input_tokens + lastUsage.cache_read_input_tokens,
+        model: lastUsageModel,
+      } : null;
+      const result = {
+        sessionId: conversationId,
+        slug: `antigravity ${conversationId.slice(0, 8)}`,
+        title: info.title,
+        cwd: info.cwd || undefined,
+        workspaces: info.workspaces,
+        model: model || undefined,
+        filePath,
+        messages,
+        subagents: [],
+        agentId: null,
+        isAntigravity: true,
+        context,
+      };
+      cacheSet(cacheKey, result, stat.mtimeMs);
+      resolve(result);
+    });
+
+    rl.on('error', () => resolve(null));
+  });
+}
+
+async function getAntigravityStatus(conversationId) {
+  const found = await findAntigravityTranscript(conversationId);
+  if (!found) return { isActive: false, mtimeMs: 0 };
+  const mtimeMs = found.stat.mtimeMs;
+  return { isActive: (Date.now() - mtimeMs) < ACTIVE_THRESHOLD_MS, mtimeMs };
+}
+
+// The prompt opens the transcript, so the first line gives the session's
+// start time and a preview. It never changes once written — cache by path.
+const antigravityHeadCache = new Map(); // filePath -> { timestamp, preview }
+
+async function readAntigravityHead(filePath) {
+  if (antigravityHeadCache.has(filePath)) return antigravityHeadCache.get(filePath);
+  let head = { timestamp: null, preview: null };
+  try {
+    const obj = JSON.parse(await readFirstLine(filePath));
+    const preview = obj.type === 'USER_INPUT' ? splitAntigravityInput(obj.content).request.replace(/\s+/g, ' ').trim() : '';
+    head = { timestamp: obj.created_at || null, preview: preview.slice(0, 200) || null };
+  } catch {}
+  if (head.timestamp) antigravityHeadCache.set(filePath, head);
+  return head;
+}
+
+async function listAntigravitySessions() {
+  const sessions = [];
+  const seen = new Set();
+  for (const root of ANTIGRAVITY_ROOTS) {
+    let entries;
+    try { entries = await fs.promises.readdir(path.join(root, 'brain'), { withFileTypes: true }); }
+    catch { continue; }
+    const index = await loadAntigravityIndex(root);
+    for (const entry of entries) {
+      const id = entry.name;
+      if (!entry.isDirectory() || !UUID_RE.test(id) || seen.has(id.toLowerCase())) continue;
+      // Conversations that never got past the prompt box have no transcript.
+      const found = await findAntigravityTranscriptIn(root, id);
+      if (!found) continue;
+      seen.add(id.toLowerCase());
+      const info = index.info(id);
+      const head = await readAntigravityHead(found.filePath);
+      sessions.push({
+        sessionId: id,
+        title: info.title,
+        preview: info.preview || head.preview,
+        cwd: info.cwd,
+        workspaces: info.workspaces,
+        timestamp: head.timestamp || found.stat.mtime.toISOString(),
+        lastModified: found.stat.mtime.toISOString(),
+        fileSize: found.stat.size,
+        isActive: (Date.now() - found.stat.mtimeMs) < ACTIVE_THRESHOLD_MS,
+      });
+    }
+  }
+  sessions.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+  return sessions;
+}
+
+module.exports = {
+  listProjects, listSessions, parseTranscript, isSessionActive, getSessionStatus,
+  parseCodexRollout, getCodexStatus,
+  listAntigravitySessions, parseAntigravityTranscript, getAntigravityStatus,
+};

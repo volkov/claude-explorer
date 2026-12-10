@@ -1,7 +1,11 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const { listProjects, listSessions, parseTranscript, isSessionActive, getSessionStatus, parseCodexRollout, getCodexStatus } = require('./parser');
+const {
+  listProjects, listSessions, parseTranscript, isSessionActive, getSessionStatus,
+  parseCodexRollout, getCodexStatus,
+  listAntigravitySessions, parseAntigravityTranscript, getAntigravityStatus,
+} = require('./parser');
 
 const PORT = process.env.PORT || 3939;
 
@@ -117,6 +121,38 @@ async function handleRequest(req, res) {
     try {
       const status = await getCodexStatus(codexStatusMatch[1]);
       sendJSON(res, status);
+    } catch (e) {
+      sendJSON(res, { error: e.message }, 500);
+    }
+    return;
+  }
+
+  // Antigravity conversations (addressed by conversation id only — no project dir)
+  if (pathname === '/api/antigravity/sessions') {
+    try {
+      sendJSON(res, await listAntigravitySessions());
+    } catch (e) {
+      sendJSON(res, { error: e.message }, 500);
+    }
+    return;
+  }
+
+  const antigravityTranscriptMatch = pathname.match(/^\/api\/antigravity\/transcript\/([^/]+)$/);
+  if (antigravityTranscriptMatch) {
+    try {
+      const transcript = await parseAntigravityTranscript(antigravityTranscriptMatch[1]);
+      if (!transcript) { sendJSON(res, { error: 'Not found' }, 404); return; }
+      sendJSON(res, transcript);
+    } catch (e) {
+      sendJSON(res, { error: e.message }, 500);
+    }
+    return;
+  }
+
+  const antigravityStatusMatch = pathname.match(/^\/api\/antigravity\/status\/([^/]+)$/);
+  if (antigravityStatusMatch) {
+    try {
+      sendJSON(res, await getAntigravityStatus(antigravityStatusMatch[1]));
     } catch (e) {
       sendJSON(res, { error: e.message }, 500);
     }
