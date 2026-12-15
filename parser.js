@@ -848,6 +848,24 @@ function isCodexSetupMessage(text) {
   return true;
 }
 
+// Context usage of one codex request, from a token_count event's info. The
+// context is input + output; cached and reasoning tokens are already part of
+// those two. Null for the empty event codex writes after a compaction.
+function codexContext(info) {
+  const u = info.last_token_usage || {};
+  const inputTokens = u.input_tokens || 0;
+  const outputTokens = u.output_tokens || 0;
+  if (inputTokens + outputTokens === 0) return null;
+  return {
+    total: inputTokens + outputTokens,
+    window: info.model_context_window || null,
+    inputTokens,
+    cachedInputTokens: u.cached_input_tokens || 0,
+    outputTokens,
+    reasoningOutputTokens: u.reasoning_output_tokens || 0,
+  };
+}
+
 async function parseCodexRollout(sessionId) {
   const filePath = await findRolloutBySessionId(sessionId);
   if (!filePath) return null;
@@ -866,16 +884,36 @@ async function parseCodexRollout(sessionId) {
   let effort = null;
   let currentAssistant = null; // open assistant "response" bubble
   // Codex rollouts report context usage (and the model's context window!) in
-  // event_msg/token_count entries; keep the latest one for the header gauge.
-  let lastTokenInfo = null;
+  // event_msg/token_count entries, one per request. It is written after the
+  // request's tool outputs, so it belongs to the latest assistant message even
+  // though that bubble is closed by then.
+  let lastAssistant = null;
+  let lastContext = null; // usage of the latest message that has one, for the header
+  const seenTotals = new Set(); // cumulative session totals already handled
 
   function closeAssistant() { currentAssistant = null; }
   function ensureAssistant(ts) {
     if (!currentAssistant) {
       currentAssistant = { type: 'assistant', role: 'assistant', timestamp: ts, model, effort, blocks: [] };
       messages.push(currentAssistant);
+      lastAssistant = currentAssistant;
     }
     return currentAssistant;
+  }
+  function recordTokenCount(info) {
+    // Codex sometimes repeats the previous event once the next reply has
+    // started. Every request grows the session total, so a total seen before
+    // marks a repeat that must not be credited to the new reply.
+    const sessionTotal = info.total_token_usage?.total_tokens;
+    if (sessionTotal != null) {
+      if (seenTotals.has(sessionTotal)) return;
+      seenTotals.add(sessionTotal);
+    }
+    // A message that already has its usage keeps it: what follows without a
+    // reply of its own is the compaction request.
+    if (!lastAssistant || lastAssistant.context) return;
+    const context = codexContext(info);
+    if (context) lastAssistant.context = lastContext = context;
   }
 
   return new Promise((resolve) => {
@@ -906,7 +944,7 @@ async function parseCodexRollout(sessionId) {
       // for rendering, except token_count which carries context usage and the
       // model context window (not present anywhere in the response_item stream).
       if (obj.type === 'event_msg' && p.type === 'token_count' && p.info) {
-        lastTokenInfo = p.info;
+        recordTokenCount(p.info);
         return;
       }
       if (obj.type !== 'response_item') return;
@@ -959,21 +997,7 @@ async function parseCodexRollout(sessionId) {
     });
 
     rl.on('close', () => {
-      let context = null;
-      if (lastTokenInfo) {
-        // last_token_usage describes the most recent request — its input size
-        // is the current context; total_token_usage is cumulative across the
-        // session and only serves as a fallback.
-        const u = lastTokenInfo.last_token_usage || lastTokenInfo.total_token_usage || {};
-        const total = (u.input_tokens || 0) + (u.output_tokens || 0);
-        if (total > 0) {
-          context = {
-            total,
-            window: lastTokenInfo.model_context_window || null,
-            model: sessionMeta.model || model || null,
-          };
-        }
-      }
+      const context = lastContext ? { ...lastContext, model: sessionMeta.model || model || null } : null;
       const result = { ...sessionMeta, filePath, messages, subagents: [], agentId: null, isCodex: true, effort, context };
       cacheSet(cacheKey, result, stat.mtimeMs);
       resolve(result);
