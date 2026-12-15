@@ -27,6 +27,9 @@ Codex rollouts and Antigravity CLI conversations.
 - The reasoning effort (`low` … `max`) is shown next to the model, both in the
   session header and on every assistant message (Claude Code: `perTurnEffort`
   / `effort`; Codex: `turn_context` effort).
+- Context usage (`281k/828k ctx`) is shown in the same two places; hover it for
+  the token breakdown. Claude Code messages count the input sent to the model,
+  Codex ones input + output, against the window recorded in the rollout.
 - The session name — set with `/rename` or generated automatically by Claude
   Code — labels the session in the project list (short id dimmed beside it)
   and ends the breadcrumb of an open session, tagged `renamed` or `auto`.

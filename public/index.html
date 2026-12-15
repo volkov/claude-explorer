@@ -1545,16 +1545,15 @@ function renderTranscriptData(data, projectDir, sessionId, bannerHtml) {
   if (data.context && data.context.total) {
     const ctxModel = data.context.model || data.model;
     const win = data.context.window || contextWindowFor(ctxModel);
-    // Codex context has no per-field breakdown; claude context does.
-    const usage = data.context.window ? null : {
+    const breakdown = data.isCodex ? codexUsageBreakdown(data.context) : usageBreakdown({
       input_tokens: data.context.inputTokens,
       cache_read_input_tokens: data.context.cacheReadTokens,
       cache_creation_input_tokens: data.context.cacheCreationTokens,
       output_tokens: data.context.outputTokens,
-    };
+    });
     const modelPart = ctxModel ? `<strong>Model:</strong> ${esc(ctxModel)} &middot; ` : `<strong>Context:</strong> `;
     const effortPart = data.effort ? `${effortHtml(data.effort)} &middot; ` : '';
-    meta.push(`<span>${modelPart}${effortPart}${ctxUsageHtml(data.context.total, win, usage)}</span>`);
+    meta.push(`<span>${modelPart}${effortPart}${ctxUsageHtml(data.context.total, win, breakdown)}</span>`);
   } else if (data.effort) {
     meta.push(`<span><strong>Effort:</strong> ${effortHtml(data.effort)}</span>`);
   }
@@ -1654,10 +1653,11 @@ function renderTranscriptEntries(entries, data, toolResultMap, projectDir, sessi
       const modelLabel = msg.model ? ` &middot; ${esc(msg.model)}` : '';
       const effortLabel = msg.effort ? ` &middot; ${effortHtml(msg.effort)}` : '';
       // Context consumed as of this message, shown quietly next to the model.
-      const ctxTokens = usageContextTokens(msg.usage);
-      const ctxLabel = ctxTokens
-        ? ` &middot; ${ctxUsageHtml(ctxTokens, contextWindowFor(msg.model || data.model), msg.usage)}`
-        : '';
+      // Codex messages carry it ready-made (msg.context), with the real window.
+      const ctxHtml = msg.context
+        ? ctxUsageHtml(msg.context.total, msg.context.window, codexUsageBreakdown(msg.context))
+        : ctxUsageHtml(usageContextTokens(msg.usage), contextWindowFor(msg.model || data.model), usageBreakdown(msg.usage));
+      const ctxLabel = ctxHtml ? ` &middot; ${ctxHtml}` : '';
       const jsonBtn = msg._raw ? `<button class="view-json-btn" onclick="showRawJson('${rawKey}')">{ } JSON</button>` : '';
       html += `<div class="msg assistant-msg">
         <div class="msg-header"><span class="role assistant">Assistant</span><span>${time}${modelLabel}${effortLabel}${ctxLabel}</span>${jsonBtn}</div>`;
@@ -2043,20 +2043,32 @@ function usageContextTokens(usage) {
   return (usage.input_tokens || 0) + (usage.cache_creation_input_tokens || 0) + (usage.cache_read_input_tokens || 0);
 }
 
+const fullTokens = n => (n || 0).toLocaleString('en-US');
+
+// What the context is made of, for the label's tooltip. Claude reports the
+// cached parts next to input_tokens; codex counts them (and reasoning) inside.
+function usageBreakdown(usage) {
+  if (!usage) return '';
+  return `input ${fullTokens(usage.input_tokens)}`
+    + `, cache read ${fullTokens(usage.cache_read_input_tokens)}`
+    + `, cache write ${fullTokens(usage.cache_creation_input_tokens)}`
+    + `, output ${fullTokens(usage.output_tokens)}`;
+}
+
+function codexUsageBreakdown(context) {
+  return `input ${fullTokens(context.inputTokens)} (${fullTokens(context.cachedInputTokens)} cached)`
+    + `, output ${fullTokens(context.outputTokens)} (${fullTokens(context.reasoningOutputTokens)} reasoning)`;
+}
+
 // Small dim "63.9k/1M ctx" label with a detailed tooltip. The % is
 // informational — Claude Code auto-compacts before the raw window fills up.
-function ctxUsageHtml(totalTokens, windowSize, usage) {
+function ctxUsageHtml(totalTokens, windowSize, breakdown) {
   if (!totalTokens) return '';
   const pct = windowSize ? Math.round((totalTokens / windowSize) * 100) : null;
   const cls = pct >= 95 ? ' crit' : (pct >= 80 ? ' warn' : '');
-  let title = `Context used: ${totalTokens.toLocaleString('en-US')} tokens`;
-  if (windowSize) title += ` of ${windowSize.toLocaleString('en-US')} (${pct}%)`;
-  if (usage) {
-    title += ` — input ${(usage.input_tokens || 0).toLocaleString('en-US')}`
-      + `, cache read ${(usage.cache_read_input_tokens || 0).toLocaleString('en-US')}`
-      + `, cache write ${(usage.cache_creation_input_tokens || 0).toLocaleString('en-US')}`
-      + `, output ${(usage.output_tokens || 0).toLocaleString('en-US')}`;
-  }
+  let title = `Context used: ${fullTokens(totalTokens)} tokens`;
+  if (windowSize) title += ` of ${fullTokens(windowSize)} (${pct}%)`;
+  if (breakdown) title += ` — ${breakdown}`;
   const label = windowSize ? `${fmtTokens(totalTokens)}/${fmtTokens(windowSize)}` : fmtTokens(totalTokens);
   return `<span class="ctx-usage${cls}" title="${esc(title)}">${label} ctx</span>`;
 }
