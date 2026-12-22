@@ -17,3 +17,6 @@ Thumbs.db
 # Environment
 .env
 .env.*
+
+# Test copy (dev.sh)
+.dev/

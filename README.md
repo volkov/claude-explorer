@@ -66,6 +66,21 @@ cannot open your transcripts. There is no setting to change that. Requests whose
 `Host` is not `localhost` or a loopback address are refused too: otherwise a
 website could point its own domain at your machine and read them (DNS rebinding).
 
+### Test copy
+
+To try a change, run a test copy from your checkout or worktree:
+
+```bash
+./dev.sh start      # start on a free port, print the URL and the log path
+./dev.sh restart    # restart after a change (same port while it is free)
+./dev.sh stop       # stop it
+./dev.sh status     # show whether it is running, its URL, PID and log
+```
+
+Every checkout has its own test copy, independent of the others and of the
+[service](#install-as-macos-service-launchd) on port 3939. It shows the same
+sessions as the service. Its PID, port and log are in `.dev/`, which git ignores.
+
 ## Langfuse sessions
 
 `#/langfuse/<session_id>` shows a session from [Langfuse](https://langfuse.com):
