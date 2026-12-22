@@ -353,22 +353,28 @@ test('the revision changes when a turn arrives or grows; only changed turns are 
 
 test('old links: a local file wins; without one the answer points to Langfuse, unless that is off', async () => {
   const id = randomUUID();
-  const urls = [`/api/transcript/-ws-project/${id}`, `/api/codex/transcript/${id}`, `/api/antigravity/transcript/${id}`];
+  const searched = {
+    [`/api/transcript/-ws-project/${id}`]: ['~/.claude/projects/-ws-project'],
+    [`/api/codex/transcript/${id}`]: ['~/.codex/sessions', '~/.codex-personal/sessions'],
+    [`/api/antigravity/transcript/${id}`]: ['~/.gemini/antigravity-cli/brain', '~/.gemini/antigravity/brain'],
+  };
+  const urls = Object.keys(searched);
+  fs.mkdirSync(path.join(server.home, '.codex-personal'));
   for (const url of urls) {
     const { status, json } = await server.get(url);
-    assert.deepEqual([status, json], [404, { error: 'Not found', langfuse: true }], url);
+    assert.deepEqual([status, json], [404, { error: 'Not found', searched: searched[url], langfuse: true }], url);
   }
-  assert.deepEqual((await server.get('/api/transcript/-ws-project/not-an-id')).json, { error: 'Not found' });
+  assert.equal((await server.get('/api/transcript/-ws-project/not-an-id')).json.langfuse, undefined);
 
   const line = value => `${JSON.stringify(value)}\n`;
   const write = (file, text) => { fs.mkdirSync(path.join(server.home, path.dirname(file)), { recursive: true }); fs.writeFileSync(path.join(server.home, file), text); };
   write(`.claude/projects/-ws-project/${id}.jsonl`, line({ type: 'user', message: { role: 'user', content: 'local' } }));
-  write(`.codex/sessions/2026/12/01/rollout-2026-12-01T10-00-00-${id}.jsonl`, line({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'local' }] } }));
+  write(`.codex-personal/sessions/2026/12/01/rollout-2026-12-01T10-00-00-${id}.jsonl`, line({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'local' }] } }));
   write(`.gemini/antigravity-cli/brain/${id}/.system_generated/logs/transcript_full.jsonl`, line({ type: 'USER_INPUT', content: 'local' }));
   addTrace(id, 1, 'copy', [generation(0, { text: 'ok' })]);
   for (const url of urls) assert.equal((await server.get(url)).json.messages[0].text, 'local', url);
   assert.deepEqual([requests, lookupCount()], [[], 0], 'Langfuse is not asked');
 
   fs.rmSync(configFile());
-  assert.deepEqual((await server.get(`/api/codex/transcript/${randomUUID()}`)).json, { error: 'Not found' });
+  assert.deepEqual((await server.get(`/api/codex/transcript/${randomUUID()}`)).json, { error: 'Not found', searched: searched[urls[1]] });
 });

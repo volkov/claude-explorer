@@ -5,6 +5,7 @@ const {
   listProjects, listSessions, parseTranscript, isSessionActive, getSessionStatus,
   parseCodexRollout, getCodexStatus,
   listAntigravitySessions, parseAntigravityTranscript, getAntigravityStatus,
+  searchedFolders,
 } = require('./parser');
 const langfuse = require('./langfuse');
 
@@ -45,10 +46,10 @@ function sendHTML(res, filePath) {
   });
 }
 
-// No local file. `langfuse` tells the page to look for the session there; it is
-// absent when Langfuse is not set up.
-function sendNoLocalTranscript(res, sessionId) {
-  sendJSON(res, { error: 'Not found', langfuse: langfuse.canOpen(sessionId) || undefined }, 404);
+// No local file in the `searched` folders. `langfuse` tells the page to look for
+// the session there; it is absent when Langfuse is not set up.
+function sendNoLocalTranscript(res, sessionId, searched) {
+  sendJSON(res, { error: 'Not found', searched, langfuse: langfuse.canOpen(sessionId) || undefined }, 404);
 }
 
 async function handleRequest(req, res) {
@@ -117,7 +118,7 @@ async function handleRequest(req, res) {
   if (transcriptMatch) {
     try {
       const transcript = await parseTranscript(transcriptMatch[1], transcriptMatch[2]);
-      if (!transcript) { sendNoLocalTranscript(res, transcriptMatch[2]); return; }
+      if (!transcript) { sendNoLocalTranscript(res, transcriptMatch[2], await searchedFolders.claude(transcriptMatch[1])); return; }
       sendJSON(res, transcript);
     } catch (e) {
       sendJSON(res, { error: e.message }, 500);
@@ -130,7 +131,7 @@ async function handleRequest(req, res) {
   if (codexTranscriptMatch) {
     try {
       const transcript = await parseCodexRollout(codexTranscriptMatch[1]);
-      if (!transcript) { sendNoLocalTranscript(res, codexTranscriptMatch[1]); return; }
+      if (!transcript) { sendNoLocalTranscript(res, codexTranscriptMatch[1], await searchedFolders.codex()); return; }
       sendJSON(res, transcript);
     } catch (e) {
       sendJSON(res, { error: e.message }, 500);
@@ -163,7 +164,7 @@ async function handleRequest(req, res) {
   if (antigravityTranscriptMatch) {
     try {
       const transcript = await parseAntigravityTranscript(antigravityTranscriptMatch[1]);
-      if (!transcript) { sendNoLocalTranscript(res, antigravityTranscriptMatch[1]); return; }
+      if (!transcript) { sendNoLocalTranscript(res, antigravityTranscriptMatch[1], await searchedFolders.antigravity()); return; }
       sendJSON(res, transcript);
     } catch (e) {
       sendJSON(res, { error: e.message }, 500);

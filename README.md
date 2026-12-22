@@ -10,6 +10,9 @@ Codex rollouts and Antigravity CLI conversations.
 - Images are shown inline — screenshots pasted into a prompt and images
   returned by tools (`Read` on a PNG, browser captures, Codex `input_image`
   outputs); click one to view it full size.
+- Codex sessions open at `#/codex/<session_id>` from any Codex home on the
+  machine: `$CODEX_HOME`, `~/.codex` and the `~/.codex-<login>` folders of other
+  logins. A login added while the server runs is found too.
 - Codex setup context (plugins, instructions, environment) is labeled System and
   collapsed by default; expand it to inspect the content or its original JSON.
 - Consecutive tool calls and thinking blocks collapse into a summary; expand any
@@ -88,7 +91,8 @@ prompts, replies, tool calls with results, model and tokens, with a link to the
 session in Langfuse. It reads one trace per turn, tagged `claude-code`, `codex`
 or `antigravity`. The links of local sessions (`#/session/…`, `#/codex/…`,
 `#/antigravity/…`) open the Langfuse copy when there is no local file. A local
-file always wins.
+file always wins. With neither, the page says that there is no local transcript
+and names the folders it checked.
 
 A turn reaches Langfuse after it ends. Until then the page says that there is no
 trace yet, and it opens the session when the first turn arrives. A copy has no

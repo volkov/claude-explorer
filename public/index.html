@@ -1283,8 +1283,8 @@ async function renderTranscript(projectDir, sessionId) {
     // Start polling for active status
     startActivePolling(decoded, sessionId);
   } catch (e) {
-    if (e.answer && e.answer.langfuse) {
-      if (generation === _activePollingGeneration) renderLangfuseTranscript(sessionId, `/api/status/${encodeURIComponent(decoded)}/${sessionId}`);
+    if (e.answer && e.answer.searched) {
+      if (generation === _activePollingGeneration) renderNoLocalTranscript(e.answer, sessionId, `/api/status/${encodeURIComponent(decoded)}/${sessionId}`);
       return;
     }
     app.innerHTML = `<div class="loading">Error loading transcript: ${esc(e.message)}</div>`;
@@ -1319,9 +1319,10 @@ async function renderCodexTranscript(sessionId) {
 
   try {
     const data = await api(`/api/codex/transcript/${encodeURIComponent(sessionId)}`);
+    const env = data.codexHome ? `CODEX_HOME=${data.codexHome} ` : '';
     const banner = `<div class="subagent-banner">
       <span>Codex transcript <strong>${esc(sessionId.slice(0, 8))}</strong></span>
-      <span style="opacity:0.7">codex resume ${esc(sessionId)}</span>
+      <span style="opacity:0.7">${esc(env)}codex resume ${esc(sessionId)}</span>
     </div>`;
     renderTranscriptData(data, null, sessionId, banner);
 
@@ -1333,8 +1334,8 @@ async function renderCodexTranscript(sessionId) {
 
     startCodexPolling(sessionId);
   } catch (e) {
-    if (e.answer && e.answer.langfuse) {
-      if (generation === _activePollingGeneration) renderLangfuseTranscript(sessionId, `/api/codex/status/${encodeURIComponent(sessionId)}`);
+    if (e.answer && e.answer.searched) {
+      if (generation === _activePollingGeneration) renderNoLocalTranscript(e.answer, sessionId, `/api/codex/status/${encodeURIComponent(sessionId)}`);
       return;
     }
     app.innerHTML = `<div class="loading">Error loading codex transcript: ${esc(e.message)}</div>`;
@@ -1428,48 +1429,73 @@ async function renderAntigravityTranscript(sessionId) {
 
     startAntigravityPolling(sessionId);
   } catch (e) {
-    if (e.answer && e.answer.langfuse) {
-      if (generation === _activePollingGeneration) renderLangfuseTranscript(sessionId, `/api/antigravity/status/${encodeURIComponent(sessionId)}`);
+    if (e.answer && e.answer.searched) {
+      if (generation === _activePollingGeneration) renderNoLocalTranscript(e.answer, sessionId, `/api/antigravity/status/${encodeURIComponent(sessionId)}`);
       return;
     }
     app.innerHTML = `<div class="loading">Error loading Antigravity transcript: ${esc(e.message)}</div>`;
   }
 }
 
+// A local link without a local file. `searched` names the folders that were
+// checked. When Langfuse is set up, the session may still be there.
+function renderNoLocalTranscript({ searched, langfuse }, sessionId, statusUrl) {
+  if (langfuse) renderLangfuseTranscript(sessionId, { searched, statusUrl });
+  else app.innerHTML = noticeHtml('No local transcript', searchedHtml(searched), TRY_AGAIN_HTML);
+}
+
+const TRY_AGAIN_HTML = '<button class="copy-btn" onclick="route()">Try again</button>';
+
+function searchedHtml(folders) {
+  return `<p>There is no file of this session in:<br>${folders.map(f => `<code>${esc(f)}</code>`).join('<br>')}</p>`;
+}
+
+function noticeHtml(title, ...parts) {
+  return `<div class="notice"><h2>${esc(title)}</h2>${parts.join('')}</div>`;
+}
+
 // Sessions that live only in Langfuse: #/langfuse/<sessionId>. The other
-// session links come here too when there is no local file; they pass the URL of
-// their local status, and as soon as a local file appears it takes over.
+// session links come here too when there is no local file; they pass `local`:
+// the folders that were checked and the URL of their local status. As soon as a
+// local file appears it takes over.
 // Turns reach Langfuse one by one, each after it ends, so keep looking for more.
 const LANGFUSE_POLL_MS = 15000;
 
-function renderLangfuseData(data, sessionId) {
+function renderLangfuseData(data, sessionId, local) {
   const { agent, url } = data.langfuse;
   // The sender keeps only the last part of many Claude messages.
   const missing = data.isCodex || data.isAntigravity ? '' : ', and some text before tool calls can be missing';
   const banner = `<div class="subagent-banner langfuse-banner">
-    <span><strong>Langfuse copy</strong> of a ${esc(agent)} session: without thinking and subagent transcripts, long fields are cut, secrets are redacted${missing}.</span>
+    <span>${local ? 'No local transcript, this is a ' : ''}<strong>Langfuse copy</strong> of a ${esc(agent)} session: without thinking and subagent transcripts, long fields are cut, secrets are redacted${missing}.</span>
     <a href="${esc(url)}" target="_blank" rel="noopener noreferrer">Open in Langfuse &#8599;</a>
   </div>`;
   renderTranscriptData(data, null, sessionId, banner);
 }
 
-function langfuseNoticeHtml(title, text, footer) {
-  return `<div class="notice"><h2>${esc(title)}</h2><p>${esc(text)}</p>${footer}</div>`;
+// Why Langfuse shows nothing. For a local link the missing file comes first.
+function langfuseNoticeHtml(title, text, footer, local) {
+  if (!local) return noticeHtml(title, `<p>${esc(text)}</p>`, footer);
+  return noticeHtml('No local transcript', searchedHtml(local.searched), `<p><strong>${esc(title)}.</strong> ${esc(text)}</p>`, footer);
 }
 
-async function renderLangfuseTranscript(sessionId, localStatusUrl) {
+async function renderLangfuseTranscript(sessionId, local) {
   stopActivePolling();
   cleanupScrollTracking();
   const generation = _activePollingGeneration;
   const isCurrent = () => generation === _activePollingGeneration;
-  breadcrumb.innerHTML = `<a href="#/">Projects</a><span>/</span><span title="${esc(sessionId)}">Langfuse session ${esc(sessionId.slice(0, 8))}</span>`;
-  app.innerHTML = '<div class="loading"><div class="spinner"></div><p>Loading from Langfuse. The first time takes longer: the key has to be looked up.</p></div>';
+  const showBreadcrumb = () => {
+    breadcrumb.innerHTML = `<a href="#/">Projects</a><span>/</span><span title="${esc(sessionId)}">Langfuse session ${esc(sessionId.slice(0, 8))}</span>`;
+  };
+  // A local link keeps its own breadcrumb until there is a copy to show.
+  if (!local) showBreadcrumb();
+  app.innerHTML = `<div class="loading"><div class="spinner"></div><p>${local ? 'No local transcript. ' : ''}Loading from Langfuse. The first time takes longer: the key has to be looked up.</p></div>`;
 
   let revision = null; // of the turns on the page
   async function load() {
     const data = await api(`/api/langfuse/transcript/${encodeURIComponent(sessionId)}`);
     if (!isCurrent()) return;
-    renderLangfuseData(data, sessionId);
+    showBreadcrumb();
+    renderLangfuseData(data, sessionId, local);
     revision = data.langfuse.revision;
   }
 
@@ -1480,11 +1506,11 @@ async function renderLangfuseTranscript(sessionId, localStatusUrl) {
     const { code, title, error } = e.answer || {};
     if (code !== 'no_trace') {
       app.innerHTML = langfuseNoticeHtml(title || 'Error loading the Langfuse session', error || e.message,
-        '<button class="copy-btn" onclick="route()">Try again</button>');
+        TRY_AGAIN_HTML, local);
       return;
     }
     app.innerHTML = langfuseNoticeHtml(title, error,
-      `<p>This page looks again every ${LANGFUSE_POLL_MS / 1000} seconds and opens the session when its first turn arrives.</p>`);
+      `<p>This page looks again every ${LANGFUSE_POLL_MS / 1000} seconds and opens the session when its ${local ? 'local file or ' : ''}first turn arrives.</p>`, local);
   }
   if (!isCurrent()) return;
 
@@ -1493,7 +1519,7 @@ async function renderLangfuseTranscript(sessionId, localStatusUrl) {
     if (isChecking || document.hidden) return;
     isChecking = true;
     try {
-      if (localStatusUrl && (await api(localStatusUrl)).mtimeMs) {
+      if (local && (await api(local.statusUrl)).mtimeMs) {
         if (isCurrent()) route();
         return;
       }
