@@ -4,6 +4,10 @@
   "scripts": {
     "start": "node server.js",
     "test": "node --test",
+    "dev:start": "./dev.sh start",
+    "dev:restart": "./dev.sh restart",
+    "dev:stop": "./dev.sh stop",
+    "dev:status": "./dev.sh status",
     "supervisor": "./supervisor.sh",
     "service:install": "./service.sh install",
     "service:uninstall": "./service.sh uninstall",
