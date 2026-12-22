@@ -725,6 +725,17 @@ a.subagent-chip:hover { background: var(--bg-subagent-hover); text-decoration: n
   gap: 12px;
   font-size: 13px;
 }
+.langfuse-banner a { margin-left: auto; white-space: nowrap; }
+
+/* A full-page message: why there is no transcript to show, and what to do. */
+.notice {
+  max-width: 560px;
+  margin: 60px auto;
+  text-align: center;
+  color: var(--text-dim);
+}
+.notice h2 { font-size: 16px; color: var(--text); margin-bottom: 8px; }
+.notice p { margin-bottom: 12px; overflow-wrap: anywhere; }
 
 /* Markdown content */
 .md-content { line-height: 1.65; }
@@ -1074,6 +1085,8 @@ function route() {
     renderAntigravityTranscript(parts[1]);
   } else if (parts[0] === 'antigravity') {
     renderAntigravityList();
+  } else if (parts[0] === 'langfuse' && parts[1]) {
+    renderLangfuseTranscript(parts[1]);
   } else {
     renderProjectList();
   }
@@ -1082,7 +1095,11 @@ function route() {
 // API helpers
 async function api(path) {
   const res = await fetch(path);
-  if (!res.ok) throw new Error(`API error: ${res.status}`);
+  if (!res.ok) {
+    const err = new Error(`API error: ${res.status}`);
+    try { err.answer = await res.json(); } catch {}
+    throw err;
+  }
   return res.json();
 }
 
@@ -1246,6 +1263,7 @@ function hideScrollButton() {
 async function renderTranscript(projectDir, sessionId) {
   stopActivePolling();
   cleanupScrollTracking();
+  const generation = _activePollingGeneration;
   const decoded = decodeURIComponent(projectDir);
   renderSessionBreadcrumb(decoded, sessionId, null);
   app.innerHTML = '<div class="loading"><div class="spinner"></div></div>';
@@ -1265,6 +1283,10 @@ async function renderTranscript(projectDir, sessionId) {
     // Start polling for active status
     startActivePolling(decoded, sessionId);
   } catch (e) {
+    if (e.answer && e.answer.langfuse) {
+      if (generation === _activePollingGeneration) renderLangfuseTranscript(sessionId, `/api/status/${encodeURIComponent(decoded)}/${sessionId}`);
+      return;
+    }
     app.innerHTML = `<div class="loading">Error loading transcript: ${esc(e.message)}</div>`;
   }
 }
@@ -1291,6 +1313,7 @@ async function renderSubagent(projectDir, sessionId, agentId) {
 async function renderCodexTranscript(sessionId) {
   stopActivePolling();
   cleanupScrollTracking();
+  const generation = _activePollingGeneration;
   breadcrumb.innerHTML = `<a href="#/">Projects</a><span>/</span>Codex session ${esc(sessionId.slice(0, 8))}`;
   app.innerHTML = '<div class="loading"><div class="spinner"></div></div>';
 
@@ -1310,6 +1333,10 @@ async function renderCodexTranscript(sessionId) {
 
     startCodexPolling(sessionId);
   } catch (e) {
+    if (e.answer && e.answer.langfuse) {
+      if (generation === _activePollingGeneration) renderLangfuseTranscript(sessionId, `/api/codex/status/${encodeURIComponent(sessionId)}`);
+      return;
+    }
     app.innerHTML = `<div class="loading">Error loading codex transcript: ${esc(e.message)}</div>`;
   }
 }
@@ -1385,6 +1412,7 @@ function renderAntigravityData(data, sessionId) {
 async function renderAntigravityTranscript(sessionId) {
   stopActivePolling();
   cleanupScrollTracking();
+  const generation = _activePollingGeneration;
   breadcrumb.innerHTML = antigravityCrumbHtml(sessionId, null);
   app.innerHTML = '<div class="loading"><div class="spinner"></div></div>';
 
@@ -1400,8 +1428,81 @@ async function renderAntigravityTranscript(sessionId) {
 
     startAntigravityPolling(sessionId);
   } catch (e) {
+    if (e.answer && e.answer.langfuse) {
+      if (generation === _activePollingGeneration) renderLangfuseTranscript(sessionId, `/api/antigravity/status/${encodeURIComponent(sessionId)}`);
+      return;
+    }
     app.innerHTML = `<div class="loading">Error loading Antigravity transcript: ${esc(e.message)}</div>`;
   }
+}
+
+// Sessions that live only in Langfuse: #/langfuse/<sessionId>. The other
+// session links come here too when there is no local file; they pass the URL of
+// their local status, and as soon as a local file appears it takes over.
+// Turns reach Langfuse one by one, each after it ends, so keep looking for more.
+const LANGFUSE_POLL_MS = 15000;
+
+function renderLangfuseData(data, sessionId) {
+  const { agent, url } = data.langfuse;
+  // The sender keeps only the last part of many Claude messages.
+  const missing = data.isCodex || data.isAntigravity ? '' : ', and some text before tool calls can be missing';
+  const banner = `<div class="subagent-banner langfuse-banner">
+    <span><strong>Langfuse copy</strong> of a ${esc(agent)} session: without thinking and subagent transcripts, long fields are cut, secrets are redacted${missing}.</span>
+    <a href="${esc(url)}" target="_blank" rel="noopener noreferrer">Open in Langfuse &#8599;</a>
+  </div>`;
+  renderTranscriptData(data, null, sessionId, banner);
+}
+
+function langfuseNoticeHtml(title, text, footer) {
+  return `<div class="notice"><h2>${esc(title)}</h2><p>${esc(text)}</p>${footer}</div>`;
+}
+
+async function renderLangfuseTranscript(sessionId, localStatusUrl) {
+  stopActivePolling();
+  cleanupScrollTracking();
+  const generation = _activePollingGeneration;
+  const isCurrent = () => generation === _activePollingGeneration;
+  breadcrumb.innerHTML = `<a href="#/">Projects</a><span>/</span><span title="${esc(sessionId)}">Langfuse session ${esc(sessionId.slice(0, 8))}</span>`;
+  app.innerHTML = '<div class="loading"><div class="spinner"></div><p>Loading from Langfuse. The first time takes longer: the key has to be looked up.</p></div>';
+
+  let revision = null; // of the turns on the page
+  async function load() {
+    const data = await api(`/api/langfuse/transcript/${encodeURIComponent(sessionId)}`);
+    if (!isCurrent()) return;
+    renderLangfuseData(data, sessionId);
+    revision = data.langfuse.revision;
+  }
+
+  try {
+    await load();
+  } catch (e) {
+    if (!isCurrent()) return;
+    const { code, title, error } = e.answer || {};
+    if (code !== 'no_trace') {
+      app.innerHTML = langfuseNoticeHtml(title || 'Error loading the Langfuse session', error || e.message,
+        '<button class="copy-btn" onclick="route()">Try again</button>');
+      return;
+    }
+    app.innerHTML = langfuseNoticeHtml(title, error,
+      `<p>This page looks again every ${LANGFUSE_POLL_MS / 1000} seconds and opens the session when its first turn arrives.</p>`);
+  }
+  if (!isCurrent()) return;
+
+  let isChecking = false;
+  _activePollingInterval = setInterval(async () => {
+    if (isChecking || document.hidden) return;
+    isChecking = true;
+    try {
+      if (localStatusUrl && (await api(localStatusUrl)).mtimeMs) {
+        if (isCurrent()) route();
+        return;
+      }
+      const status = await api(`/api/langfuse/status/${encodeURIComponent(sessionId)}`);
+      if (isCurrent() && status.revision && status.revision !== revision) await load();
+    } catch {} finally {
+      isChecking = false;
+    }
+  }, LANGFUSE_POLL_MS);
 }
 
 // Ignore invisible messages before grouping so tool results and sidechains do
@@ -1525,7 +1626,7 @@ function renderTranscriptData(data, projectDir, sessionId, bannerHtml) {
     }
   }
 
-  const transcriptKey = JSON.stringify([!!data.isCodex, !!data.isAntigravity, projectDir, sessionId, data.agentId || null]);
+  const transcriptKey = JSON.stringify([!!data.isCodex, !!data.isAntigravity, !!data.langfuse, projectDir, sessionId, data.agentId || null]);
   const disclosureState = captureTranscriptDisclosures(transcriptKey);
   let html = '';
   // NOTE: the "Working" activity pill is a persistent node in the header, OUTSIDE
@@ -1544,7 +1645,7 @@ function renderTranscriptData(data, projectDir, sessionId, bannerHtml) {
   // Model + current context usage, kept together and understated.
   if (data.context && data.context.total) {
     const ctxModel = data.context.model || data.model;
-    const win = data.context.window || contextWindowFor(ctxModel);
+    const win = data.context.window || (data.isCodex ? null : contextWindowFor(ctxModel));
     const breakdown = data.isCodex ? codexUsageBreakdown(data.context) : usageBreakdown({
       input_tokens: data.context.inputTokens,
       cache_read_input_tokens: data.context.cacheReadTokens,
@@ -2057,7 +2158,9 @@ function usageBreakdown(usage) {
 
 function codexUsageBreakdown(context) {
   return `input ${fullTokens(context.inputTokens)} (${fullTokens(context.cachedInputTokens)} cached)`
-    + `, output ${fullTokens(context.outputTokens)} (${fullTokens(context.reasoningOutputTokens)} reasoning)`;
+    + `, output ${fullTokens(context.outputTokens)}`
+    // Langfuse copies do not say how much of the output was reasoning.
+    + (context.reasoningOutputTokens === undefined ? '' : ` (${fullTokens(context.reasoningOutputTokens)} reasoning)`);
 }
 
 // Small dim "63.9k/1M ctx" label with a detailed tooltip. The % is

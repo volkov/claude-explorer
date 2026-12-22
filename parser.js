@@ -1341,4 +1341,7 @@ module.exports = {
   listProjects, listSessions, parseTranscript, isSessionActive, getSessionStatus,
   parseCodexRollout, getCodexStatus,
   listAntigravitySessions, parseAntigravityTranscript, getAntigravityStatus,
+  // Shared with langfuse.js, which builds the same message shape from traces.
+  UUID_RE, SKILL_BODY_RE, normalizeImage, tagSkillLoads,
+  codexToolInput, codexToolOutput, antigravityToolInput, antigravityStepOutput,
 };

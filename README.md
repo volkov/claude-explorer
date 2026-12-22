@@ -44,6 +44,8 @@ Codex rollouts and Antigravity CLI conversations.
   context usage, live updates while it runs, and the `agy --conversation=<id>`
   command to resume it. The context the CLI appends to the prompt (local time,
   model change) is folded as System.
+- Agent sessions that exist only in Langfuse (an agent that ran on another
+  machine) open like local ones, see [Langfuse sessions](#langfuse-sessions).
 - Sessions being written right now show a compact, pulsing "Working" pill in the
   header with the age of the latest message; it stays visible while scrolling.
 - Search/filter projects and sessions
@@ -58,6 +60,48 @@ node server.js
 Open http://localhost:3939
 
 Set custom port: `PORT=8080 node server.js`
+
+The server listens on loopback only (`127.0.0.1` and `::1`), so other machines
+cannot open your transcripts. There is no setting to change that. Requests whose
+`Host` is not `localhost` or a loopback address are refused too: otherwise a
+website could point its own domain at your machine and read them (DNS rebinding).
+
+## Langfuse sessions
+
+`#/langfuse/<session_id>` shows a session from [Langfuse](https://langfuse.com):
+prompts, replies, tool calls with results, model and tokens, with a link to the
+session in Langfuse. It reads one trace per turn, tagged `claude-code`, `codex`
+or `antigravity`. The links of local sessions (`#/session/…`, `#/codex/…`,
+`#/antigravity/…`) open the Langfuse copy when there is no local file. A local
+file always wins.
+
+A turn reaches Langfuse after it ends. Until then the page says that there is no
+trace yet, and it opens the session when the first turn arrives. A copy has no
+thinking and no subagent transcripts, and it can lack more (cut fields, redacted
+secrets, text before tool calls), depending on what the sender leaves out.
+
+This is off until you create `~/.config/claude-explorer/langfuse.json`:
+
+```json
+{
+  "baseUrl": "https://langfuse.example.com",
+  "projectId": "<project ID from the Langfuse URL>",
+  "publicKey": "pk-lf-...",
+  "userId": "<your user ID in the traces>",
+  "secretKeyCommand": ["your-vault-cli", "read", "langfuse-secret-key"]
+}
+```
+
+- `secretKeyCommand` is a program and its arguments, run without a shell. It must
+  print the secret key. It runs on first use, and again if Langfuse stops
+  accepting the key. The key stays in the memory of the server: it is not written
+  to disk, logged or sent to the browser.
+- A Langfuse key can read the traces of everybody in the project. Only sessions
+  whose traces all have your `userId` are shown.
+- Nothing is written to Langfuse. Changes to the file apply without a restart.
+- When the program works in a terminal but is not found by the
+  [service](#install-as-macos-service-launchd), give its full path: the service
+  has a short `PATH`.
 
 ## Supervisor (auto-restart on GitHub changes)
 

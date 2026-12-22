@@ -6,8 +6,18 @@ const {
   parseCodexRollout, getCodexStatus,
   listAntigravitySessions, parseAntigravityTranscript, getAntigravityStatus,
 } = require('./parser');
+const langfuse = require('./langfuse');
 
 const PORT = process.env.PORT || 3939;
+
+// Transcripts are private and nothing here asks for a password, so the server
+// is reachable from this machine only. Deliberately not configurable. Both
+// addresses, because a browser may try either one for "localhost".
+const LOOPBACK_HOSTS = ['127.0.0.1', '::1'];
+
+// Another site can point its own domain at 127.0.0.1 (DNS rebinding) and would
+// then read the API as its own origin. The Host header still has that domain.
+const LOOPBACK_HOST_RE = /^(localhost|127(\.\d{1,3}){3}|\[::1\])(:\d+)?$/i;
 
 // ── Global error handlers — prevent silent crashes ──────────────────
 process.on('uncaughtException', (err) => {
@@ -35,7 +45,19 @@ function sendHTML(res, filePath) {
   });
 }
 
+// No local file. `langfuse` tells the page to look for the session there; it is
+// absent when Langfuse is not set up.
+function sendNoLocalTranscript(res, sessionId) {
+  sendJSON(res, { error: 'Not found', langfuse: langfuse.canOpen(sessionId) || undefined }, 404);
+}
+
 async function handleRequest(req, res) {
+  if (!LOOPBACK_HOST_RE.test(req.headers.host || '')) {
+    res.writeHead(403);
+    res.end('Forbidden: open this server as localhost');
+    return;
+  }
+
   let url, pathname;
   try {
     url = new URL(req.url, `http://${req.headers.host}`);
@@ -95,7 +117,7 @@ async function handleRequest(req, res) {
   if (transcriptMatch) {
     try {
       const transcript = await parseTranscript(transcriptMatch[1], transcriptMatch[2]);
-      if (!transcript) { sendJSON(res, { error: 'Not found' }, 404); return; }
+      if (!transcript) { sendNoLocalTranscript(res, transcriptMatch[2]); return; }
       sendJSON(res, transcript);
     } catch (e) {
       sendJSON(res, { error: e.message }, 500);
@@ -108,7 +130,7 @@ async function handleRequest(req, res) {
   if (codexTranscriptMatch) {
     try {
       const transcript = await parseCodexRollout(codexTranscriptMatch[1]);
-      if (!transcript) { sendJSON(res, { error: 'Not found' }, 404); return; }
+      if (!transcript) { sendNoLocalTranscript(res, codexTranscriptMatch[1]); return; }
       sendJSON(res, transcript);
     } catch (e) {
       sendJSON(res, { error: e.message }, 500);
@@ -141,7 +163,7 @@ async function handleRequest(req, res) {
   if (antigravityTranscriptMatch) {
     try {
       const transcript = await parseAntigravityTranscript(antigravityTranscriptMatch[1]);
-      if (!transcript) { sendJSON(res, { error: 'Not found' }, 404); return; }
+      if (!transcript) { sendNoLocalTranscript(res, antigravityTranscriptMatch[1]); return; }
       sendJSON(res, transcript);
     } catch (e) {
       sendJSON(res, { error: e.message }, 500);
@@ -159,20 +181,39 @@ async function handleRequest(req, res) {
     return;
   }
 
+  // Sessions that live only in Langfuse (addressed by session id)
+  const langfuseMatch = pathname.match(/^\/api\/langfuse\/(transcript|status)\/([^/]+)$/);
+  if (langfuseMatch) {
+    const [, what, sessionId] = langfuseMatch;
+    try {
+      sendJSON(res, await (what === 'status' ? langfuse.getStatus(sessionId) : langfuse.getTranscript(sessionId)));
+    } catch (e) {
+      if (e instanceof langfuse.LangfuseError) sendJSON(res, { code: e.code, title: e.title, error: e.message }, e.status);
+      else sendJSON(res, { error: e.message }, 500);
+    }
+    return;
+  }
+
   // Serve static files or fallback to index.html
   sendHTML(res, path.join(__dirname, 'public', 'index.html'));
 }
 
-const server = http.createServer(handleRequest);
+function listen(host) {
+  const server = http.createServer(handleRequest);
+  server.on('error', (err) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(`[server] Port ${PORT} is already in use on ${host}. Exiting.`);
+      process.exit(1);
+    }
+    if (host === '::1' && ['EADDRNOTAVAIL', 'EAFNOSUPPORT'].includes(err.code)) {
+      console.log('[server] No IPv6 on this machine, listening on 127.0.0.1 only');
+      return;
+    }
+    console.error(`[server] Server error: ${err.stack || err}`);
+  });
+  server.listen({ port: PORT, host }, () => {
+    console.log(`Claude Transcript Viewer running at http://localhost:${PORT} (${host})`);
+  });
+}
 
-server.on('error', (err) => {
-  if (err.code === 'EADDRINUSE') {
-    console.error(`[server] Port ${PORT} is already in use. Exiting.`);
-    process.exit(1);
-  }
-  console.error(`[server] Server error: ${err.stack || err}`);
-});
-
-server.listen(PORT, () => {
-  console.log(`Claude Transcript Viewer running at http://localhost:${PORT}`);
-});
+LOOPBACK_HOSTS.forEach(listen);
