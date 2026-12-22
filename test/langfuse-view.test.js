@@ -120,6 +120,10 @@ const oldLinks = [
   ['codex', `#/codex/${id}`, `/api/codex/transcript/${id}`, `/api/codex/status/${id}`],
   ['antigravity', `#/antigravity/${id}`, `/api/antigravity/transcript/${id}`, `/api/antigravity/status/${id}`],
 ];
+const searched = ['~/first/folder', '~/<second>/folder'];
+const noLocalFile = langfuse => ({ status: 404, body: { error: 'Not found', searched, langfuse } });
+const noLocalNotice = /<h2>No local transcript<\/h2><p>There is no file of this session in:<br><code>~\/first\/folder<\/code><br><code>~\/&lt;second&gt;\/folder<\/code><\/p>/;
+
 for (const [name, hash, localTranscript, localStatus] of oldLinks) {
   test(`#/${name} link: local file first, then Langfuse, and back when a local file appears`, async () => {
     const local = { body: { sessionId: id, messages: [{ type: 'user', text: 'local file' }] } };
@@ -129,11 +133,12 @@ for (const [name, hash, localTranscript, localStatus] of oldLinks) {
     assert.ok(!present.requests.some(url => url.includes('langfuse')));
 
     const page = viewer(hash, {
-      [localTranscript]: { status: 404, body: { error: 'Not found', langfuse: true } }, [localStatus]: { body: { isActive: false, mtimeMs: 0 } },
+      [localTranscript]: noLocalFile(true), [localStatus]: { body: { isActive: false, mtimeMs: 0 } },
       [transcriptUrl]: session('copy'), [statusUrl]: { body: { revision: 'copy' } },
     });
     await page.go();
-    assert.match(page.app.innerHTML, /Langfuse copy[\s\S]*<p>copy<\/p>/);
+    assert.match(page.app.innerHTML, /No local transcript, this is a <strong>Langfuse copy[\s\S]*<p>copy<\/p>/);
+    assert.match(page.elements.breadcrumb.innerHTML, /Langfuse session/);
     page.responses[localTranscript] = local;
     page.responses[localStatus] = { body: { isActive: true, mtimeMs: 5 } };
     await page.tick();
@@ -141,13 +146,54 @@ for (const [name, hash, localTranscript, localStatus] of oldLinks) {
     assert.doesNotMatch(page.app.innerHTML, /Langfuse copy/);
   });
 
-  test(`#/${name} link with Langfuse off: the same error as before`, async () => {
-    const page = viewer(hash, {});
+  test(`#/${name} link with neither a local file nor a trace: says so, names the folders and looks again`, async () => {
+    const page = viewer(hash, {
+      [localTranscript]: noLocalFile(true), [localStatus]: { body: { isActive: false, mtimeMs: 0 } },
+      [transcriptUrl]: problem(404, 'no_trace'), [statusUrl]: { body: { revision: null } },
+    });
     await page.go();
-    assert.match(page.app.innerHTML, /^<div class="loading">Error loading [\w ]*transcript: API error: 404<\/div>$/);
+    assert.match(page.app.innerHTML, noLocalNotice);
+    assert.match(page.app.innerHTML, /<strong>Title &lt;no_trace&gt;\.<\/strong> Reason of no_trace[\s\S]*looks again every 15 seconds[^<]*local file or first turn/);
+    assert.doesNotMatch(page.elements.breadcrumb.innerHTML, /Langfuse/);
+    page.responses[localTranscript] = { body: { sessionId: id, messages: [{ type: 'user', text: 'local file' }] } };
+    page.responses[localStatus] = { body: { isActive: true, mtimeMs: 5 } };
+    await page.tick();
+    assert.match(page.app.innerHTML, /<p>local file<\/p>/);
+  });
+
+  test(`#/${name} link without a local file while Langfuse fails: both are on the page`, async () => {
+    const page = viewer(hash, { [localTranscript]: noLocalFile(true), [transcriptUrl]: problem(502, 'key') });
+    await page.go();
+    assert.match(page.app.innerHTML, noLocalNotice);
+    assert.match(page.app.innerHTML, /<strong>Title &lt;key&gt;\.<\/strong> Reason of key[\s\S]*Try again</);
+    assert.equal(page.timers.size, 0);
+  });
+
+  test(`#/${name} link without a local file with Langfuse off: no word about Langfuse`, async () => {
+    const page = viewer(hash, { [localTranscript]: noLocalFile() });
+    await page.go();
+    assert.match(page.app.innerHTML, noLocalNotice);
+    assert.match(page.app.innerHTML, /onclick="route\(\)">Try again</);
+    assert.doesNotMatch(page.app.innerHTML, /Langfuse/);
     assert.deepEqual(page.requests, [localTranscript]);
   });
+
+  test(`#/${name} link: another error is still shown as an error`, async () => {
+    const page = viewer(hash, { [localTranscript]: { status: 500, body: { error: 'broken' } } });
+    await page.go();
+    assert.match(page.app.innerHTML, /^<div class="loading">Error loading [\w ]*transcript: API error: 500<\/div>$/);
+  });
 }
+
+test('the resume command of a Codex session names its home when that is not the default one', async () => {
+  const codex = codexHome => ({ body: { sessionId: id, isCodex: true, codexHome, messages: [{ type: 'user', text: 'prompt' }] } });
+  const page = viewer(`#/codex/${id}`, { [`/api/codex/transcript/${id}`]: codex(null) });
+  await page.go();
+  assert.ok(page.app.innerHTML.includes(`>codex resume ${id}<`));
+  page.responses[`/api/codex/transcript/${id}`] = codex('~/.codex-personal');
+  await page.go();
+  assert.ok(page.app.innerHTML.includes(`>CODEX_HOME=~/.codex-personal codex resume ${id}<`));
+});
 
 test('a slow answer does not replace the page the user has moved on to', async () => {
   let answer;

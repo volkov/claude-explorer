@@ -5,14 +5,15 @@ const readline = require('readline');
 const CLAUDE_DIR = path.join(require('os').homedir(), '.claude');
 const PROJECTS_DIR = path.join(CLAUDE_DIR, 'projects');
 
-// Codex stores each session as a JSONL "rollout" under ~/.codex/sessions,
+// Codex stores each session as a JSONL "rollout" under <home>/sessions,
 // bucketed by start date: sessions/YYYY/MM/DD/rollout-<ts>-<session_id>.jsonl.
-// Honor CODEX_HOME if set (matches codex CLI behavior); default to ~/.codex.
-const CODEX_HOME = process.env.CODEX_HOME || path.join(require('os').homedir(), '.codex');
-const CODEX_DIR = path.join(CODEX_HOME, 'sessions');
+// The default home is $CODEX_HOME or ~/.codex (matches codex CLI behavior);
+// codexHomes() lists the others.
+const BUILTIN_CODEX_HOME = path.join(require('os').homedir(), '.codex');
+const DEFAULT_CODEX_HOME = process.env.CODEX_HOME || BUILTIN_CODEX_HOME;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-// Cache resolved session_id -> rollout path so status polling doesn't re-walk
-// the whole tree every 5s. Rollout paths are stable once created.
+// Cache resolved session_id -> { home, filePath } so status polling doesn't
+// re-walk the trees every 5s. Rollout paths are stable once created.
 const codexPathCache = new Map();
 
 // Simple LRU cache with mtime tracking
@@ -738,13 +739,34 @@ async function getSessionStatus(projectDir, sessionId, agentId) {
 // `response_item` stream into the SAME shape the claude renderer expects, so the
 // existing front-end (messages/blocks/toolResults) is reused verbatim.
 
-// Find the rollout file for a session id: ~/.codex/sessions/**/rollout-*-<id>.jsonl
+// Every Codex home on this machine: the default one, ~/.codex, then the homes of
+// other logins (~/.codex-<login>) by name. A home that is a link to an earlier
+// one is skipped. Read on every lookup: a login can appear while the server runs.
+async function codexHomes() {
+  const userHome = require('os').homedir();
+  const homes = [DEFAULT_CODEX_HOME, BUILTIN_CODEX_HOME];
+  let names = [];
+  try { names = await fs.promises.readdir(userHome); } catch {}
+  for (const name of names.filter(n => n.startsWith('.codex-')).sort()) {
+    const home = path.join(userHome, name);
+    try { if ((await fs.promises.stat(home)).isDirectory()) homes.push(home); } catch {}
+  }
+  const unique = new Map(); // real path -> home
+  for (const home of homes) {
+    const real = await fs.promises.realpath(home).catch(() => home);
+    if (!unique.has(real)) unique.set(real, home);
+  }
+  return [...unique.values()];
+}
+
+// Find the rollout of a session id, <home>/sessions/**/rollout-*-<id>.jsonl, in
+// any Codex home: { home, filePath }.
 async function findRolloutBySessionId(sessionId) {
   if (!sessionId || !UUID_RE.test(sessionId)) return null;
 
   const cached = codexPathCache.get(sessionId);
   if (cached) {
-    try { await fs.promises.stat(cached); return cached; } catch { codexPathCache.delete(sessionId); }
+    try { await fs.promises.stat(cached.filePath); return cached; } catch { codexPathCache.delete(sessionId); }
   }
 
   const suffix = `-${sessionId.toLowerCase()}.jsonl`;
@@ -774,9 +796,14 @@ async function findRolloutBySessionId(sessionId) {
     return null;
   }
 
-  const found = await walk(CODEX_DIR);
-  if (found) codexPathCache.set(sessionId, found);
-  return found;
+  for (const home of await codexHomes()) {
+    const filePath = await walk(path.join(home, 'sessions'));
+    if (!filePath) continue;
+    const found = { home, filePath };
+    codexPathCache.set(sessionId, found);
+    return found;
+  }
+  return null;
 }
 
 // Map codex tool payloads to a claude-like tool_use input object so the shared
@@ -867,8 +894,9 @@ function codexContext(info) {
 }
 
 async function parseCodexRollout(sessionId) {
-  const filePath = await findRolloutBySessionId(sessionId);
-  if (!filePath) return null;
+  const found = await findRolloutBySessionId(sessionId);
+  if (!found) return null;
+  const { home, filePath } = found;
 
   let stat;
   try { stat = await fs.promises.stat(filePath); } catch { return null; }
@@ -998,7 +1026,9 @@ async function parseCodexRollout(sessionId) {
 
     rl.on('close', () => {
       const context = lastContext ? { ...lastContext, model: sessionMeta.model || model || null } : null;
-      const result = { ...sessionMeta, filePath, messages, subagents: [], agentId: null, isCodex: true, effort, context };
+      // `codex resume` finds the session only when it runs with the same home.
+      const codexHome = home === DEFAULT_CODEX_HOME ? null : tildePath(home);
+      const result = { ...sessionMeta, filePath, codexHome, messages, subagents: [], agentId: null, isCodex: true, effort, context };
       cacheSet(cacheKey, result, stat.mtimeMs);
       resolve(result);
     });
@@ -1008,10 +1038,10 @@ async function parseCodexRollout(sessionId) {
 }
 
 async function getCodexStatus(sessionId) {
-  const filePath = await findRolloutBySessionId(sessionId);
-  if (!filePath) return { isActive: false, mtimeMs: 0 };
+  const found = await findRolloutBySessionId(sessionId);
+  if (!found) return { isActive: false, mtimeMs: 0 };
   try {
-    const stat = await fs.promises.stat(filePath);
+    const stat = await fs.promises.stat(found.filePath);
     return { isActive: (Date.now() - stat.mtimeMs) < ACTIVE_THRESHOLD_MS, mtimeMs: stat.mtimeMs };
   } catch {
     return { isActive: false, mtimeMs: 0 };
@@ -1337,7 +1367,24 @@ async function listAntigravitySessions() {
   return sessions;
 }
 
+// ── Where transcripts are looked up ────────────────────────────────────
+
+// /Users/me/.codex -> ~/.codex
+function tildePath(filePath) {
+  const userHome = require('os').homedir();
+  return filePath.startsWith(userHome + path.sep) ? `~${filePath.slice(userHome.length)}` : filePath;
+}
+
+// The folders searched for a session of each agent, for the page to name when
+// there is no file.
+const searchedFolders = {
+  claude: async projectDir => [tildePath(path.join(PROJECTS_DIR, projectDir))],
+  codex: async () => (await codexHomes()).map(home => tildePath(path.join(home, 'sessions'))),
+  antigravity: async () => ANTIGRAVITY_ROOTS.map(root => tildePath(path.join(root, 'brain'))),
+};
+
 module.exports = {
+  searchedFolders,
   listProjects, listSessions, parseTranscript, isSessionActive, getSessionStatus,
   parseCodexRollout, getCodexStatus,
   listAntigravitySessions, parseAntigravityTranscript, getAntigravityStatus,
