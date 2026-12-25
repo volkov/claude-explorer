@@ -252,6 +252,8 @@ a:hover { text-decoration: underline; }
 .system-msg:not([open]) > summary, .skill-msg:not([open]) > summary { margin-bottom: 0; }
 .system-msg > summary::before, .skill-msg > summary::before { content: '\25b6'; font-size: 9px; }
 .system-msg[open] > summary::before, .skill-msg[open] > summary::before { content: '\25bc'; }
+/* A run of system messages: one row that opens into the usual rows */
+.system-group > .system-msg { padding: 8px 12px; margin-top: 4px; background: var(--bg); }
 .system-msg > summary::-webkit-details-marker, .skill-msg > summary::-webkit-details-marker { display: none; }
 
 .msg-header {
@@ -1531,6 +1533,7 @@ async function renderLangfuseTranscript(sessionId, local) {
   }, LANGFUSE_POLL_MS);
 }
 
+// Runs of activity and runs of system messages get groups of their own.
 // Ignore invisible messages before grouping so tool results and sidechains do
 // not split a run. Keep source positions as stable IDs while live data grows.
 function groupTranscriptEntries(data) {
@@ -1539,9 +1542,10 @@ function groupTranscriptEntries(data) {
     if (msg.isSidechain && !data.agentId) return;
     const append = (block, blockIndex) => {
       const activity = block && (block.type === 'thinking' || block.type === 'tool_use');
+      const system = msg.type === 'system';
       let group = groups[groups.length - 1];
-      if (!group || group.activity !== !!activity) {
-        group = { activity: !!activity, entries: [] };
+      if (!group || group.activity !== !!activity || group.system !== system) {
+        group = { activity: !!activity, system, entries: [] };
         groups.push(group);
       }
       group.entries.push({ msg, msgIndex, block, key: `m${msgIndex}-b${blockIndex}` });
@@ -1555,6 +1559,10 @@ function groupTranscriptEntries(data) {
     }
   });
   return groups;
+}
+
+function renderSystemGroupSummary(entries) {
+  return `<summary class="msg-header"><span class="role system">System</span><span>${messageTime(entries[0].msg)}</span><span>Session context &middot; ${entries.length} messages</span></summary>`;
 }
 
 function renderActivitySummary(entries, toolResultMap) {
@@ -1709,15 +1717,20 @@ function renderTranscriptData(data, projectDir, sessionId, bannerHtml) {
   html += `<div class="transcript" data-transcript-key="${esc(transcriptKey)}">`;
   let unfoldedEntries = [];
   for (const group of groupTranscriptEntries(data)) {
-    const folded = group.activity && group.entries.length > 1;
+    const folded = (group.activity || group.system) && group.entries.length > 1;
     if (!folded) {
       unfoldedEntries.push(...group.entries);
       continue;
     }
     html += renderTranscriptEntries(unfoldedEntries, data, toolResultMap, projectDir, sessionId);
     unfoldedEntries = [];
-    html += `<details class="activity-group" id="activity-${group.entries[0].key}">`;
-    html += renderActivitySummary(group.entries, toolResultMap);
+    if (group.system) {
+      html += `<details class="msg system-msg system-group" id="system-group-${group.entries[0].key}">`;
+      html += renderSystemGroupSummary(group.entries);
+    } else {
+      html += `<details class="activity-group" id="activity-${group.entries[0].key}">`;
+      html += renderActivitySummary(group.entries, toolResultMap);
+    }
     html += renderTranscriptEntries(group.entries, data, toolResultMap, projectDir, sessionId);
     html += '</details>';
   }
@@ -1736,6 +1749,10 @@ function renderTranscriptData(data, projectDir, sessionId, bannerHtml) {
   });
 }
 
+function messageTime(msg) {
+  return msg.timestamp ? new Date(msg.timestamp).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) : '';
+}
+
 function renderTranscriptEntries(entries, data, toolResultMap, projectDir, sessionId) {
   let html = '';
   let assistantMsg = null;
@@ -1747,7 +1764,7 @@ function renderTranscriptEntries(entries, data, toolResultMap, projectDir, sessi
     const rawKey = 'raw_' + msgIndex;
 
     if ((msg.type === 'user' || msg.type === 'system') && hasVisibleContent(msg)) {
-      const time = msg.timestamp ? new Date(msg.timestamp).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) : '';
+      const time = messageTime(msg);
       const jsonBtn = msg._raw ? `<button class="view-json-btn" onclick="showRawJson('${rawKey}')">{ } JSON</button>` : '';
       // A pasted screenshot may be the entire prompt — render the text part
       // only when there is one, and the images (if any) beneath it.
@@ -1776,7 +1793,7 @@ function renderTranscriptEntries(entries, data, toolResultMap, projectDir, sessi
     if (msg.type !== 'assistant') continue;
     if (assistantMsg !== msg) {
       assistantMsg = msg;
-      const time = msg.timestamp ? new Date(msg.timestamp).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) : '';
+      const time = messageTime(msg);
       const modelLabel = msg.model ? ` &middot; ${esc(msg.model)}` : '';
       const effortLabel = msg.effort ? ` &middot; ${effortHtml(msg.effort)}` : '';
       // Context consumed as of this message, shown quietly next to the model.

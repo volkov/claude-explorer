@@ -15,6 +15,7 @@ Codex rollouts and Antigravity CLI conversations.
   logins. A login added while the server runs is found too.
 - Codex setup context (plugins, instructions, environment) is labeled System and
   collapsed by default; expand it to inspect the content or its original JSON.
+  Several System messages in a row collapse into one line with their count.
 - Consecutive tool calls and thinking blocks collapse into a summary; expand any
   group to inspect its calls and results. Expanded details stay open during live updates.
 - Subagent runs (`Agent` / `Task` calls and forked skills) stay inside a
