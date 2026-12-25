@@ -86,6 +86,34 @@ test('system context renders collapsed with its own label and preserves the user
   assert.match(app.innerHTML, /id="system-m0-b0"/);
 });
 
+test('consecutive system messages fold into one row that keeps each message and its JSON', () => {
+  const { context, app } = viewer();
+  const system = (content, minute) => ({
+    type: 'system', text: content, timestamp: `2026-09-05T01:${minute}:00.000Z`, _raw: JSON.stringify({ content }),
+  });
+  const data = { isCodex: true, messages: [
+    system('Permissions', 10), result('hidden'), system('Skills', 11), system('Environment', 12),
+    user('Fix the label.'), system('Command sessions', 13),
+  ] };
+  assert.deepEqual(plain(context.groupTranscriptEntries(data).map(g => [g.system, g.entries.map(e => e.key)])), [
+    [true, ['m0-b0', 'm2-b0', 'm3-b0']], [false, ['m4-b0']], [true, ['m5-b0']],
+  ]);
+  context.renderTranscriptData(data, null, 'session');
+  const html = app.innerHTML;
+  assert.equal((html.match(/class="msg system-msg system-group"/g) || []).length, 1);
+  assert.match(html, /<details class="msg system-msg system-group" id="system-group-m0-b0">/);
+  assert.match(html, /Session context &middot; 3 messages/);
+  const [group, rest] = html.split('<div class="msg user-msg">');
+  assert.equal(group.match(/<details/g).length, group.match(/<\/details>/g).length, 'the group closes before the prompt');
+  for (const [index, content] of [[0, 'Permissions'], [2, 'Skills'], [3, 'Environment']]) {
+    assert.ok(group.includes(`id="system-m${index}-b0"`));
+    assert.ok(group.includes(content));
+    assert.ok(group.includes(`showRawJson('raw_${index}')`));
+    assert.equal(JSON.parse(context._rawJsonMap[`raw_${index}`]).content, content);
+  }
+  assert.match(rest, /<details class="msg system-msg" id="system-m5-b0">/, 'a lone message keeps its own row');
+});
+
 test('system context stays visible between separate activity groups', () => {
   const { context, app } = viewer();
   const data = { messages: [
